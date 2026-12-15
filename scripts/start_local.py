@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
-def build(cuda=False, openmp=True):
+def build(cuda=False, openmp=True, build_dir=None):
     env = os.environ.copy()
     if os.name == 'nt':
         env = {k.upper(): v for k, v in env.items()}
@@ -24,16 +25,19 @@ def build(cuda=False, openmp=True):
             key, sep, value = line.partition('=')
             if sep and key:
                 env[key.upper()] = value
-    folder = ROOT/('build-local-app-cuda' if cuda else ('build-local-app' if openmp else 'build-local-app-serial'))
+    folder = build_dir or ROOT/('build-local-app-cuda' if cuda else ('build-local-app' if openmp else 'build-local-app-serial'))
     compiler = []
     if cuda:
         compiler += ['-DCMAKE_CUDA_ARCHITECTURES=native']
     if os.name == 'nt':
         compiler += ['-DCMAKE_CXX_COMPILER='+str(Path(install)/'VC/Tools/MSVC'/env['VCTOOLSVERSION'].strip('/\\')/'bin/Hostx64/x64/cl.exe')]
-    subprocess.run(['cmake', '--fresh', '-S', str(ROOT), '-B', str(folder), '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+    cmake = shutil.which('cmake.exe' if os.name == 'nt' else 'cmake', path=env['PATH'])
+    if not cmake:
+        raise RuntimeError('CMake is required in the build environment')
+    subprocess.run([cmake, '--fresh', '-S', str(ROOT), '-B', str(folder), '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                     '-DMC_ENABLE_CUDA='+('ON' if cuda else 'OFF'), '-DMC_ENABLE_OPENMP='+('ON' if openmp else 'OFF'),
                     '-DMC_BUILD_CPU_TOOLS=OFF', '-DBUILD_TESTING=ON']+compiler, check=True, env=env)
-    subprocess.run(['cmake', '--build', str(folder), '--parallel', '4'], check=True, env=env)
+    subprocess.run([cmake, '--build', str(folder), '--parallel', '4'], check=True, env=env)
     executable = folder/('mc_var.exe' if os.name == 'nt' else 'mc_var')
     manifest = {'executable_sha256': hashlib.sha256(executable.read_bytes()).hexdigest(),
                 'source_sha256': source_hash(), 'configuration': 'Release', 'cuda': cuda, 'openmp': openmp}

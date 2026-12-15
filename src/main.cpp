@@ -32,6 +32,31 @@ int main(int argc, char** argv) {
             std::cout << "mc_var " MC_APPLICATION_VERSION " (CSV support enabled)\n";
             return 0;
         }
+        if (argc == 2 && std::string(argv[1]) == "--app-capabilities") {
+            std::cout << "{\"openmp_built\":"
+#ifdef MC_HAS_OPENMP
+                      << "true"
+#else
+                      << "false"
+#endif
+                      << ",\"cuda_built\":"
+#ifdef MC_HAS_CUDA
+                      << "true"
+#else
+                      << "false"
+#endif
+                      << "}\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--list-cuda-devices") {
+#ifdef MC_HAS_CUDA
+            const auto devices = mc::cuda_devices();
+            mc::write_cuda_devices_json(std::cout, devices);
+            return 0;
+#else
+            throw std::invalid_argument("CUDA support was not built");
+#endif
+        }
         const bool json_mode = argc > 1 && std::string(argv[argc - 1]) == "--json";
         if (json_mode) --argc;
         std::string backend = "serial";
@@ -39,6 +64,9 @@ int main(int argc, char** argv) {
         std::string cuda_mode = "full-device";
         std::size_t batch_size = 0;
         bool cuda_mode_seen = false, batch_seen = false;
+        int cuda_device = 0;
+        bool cuda_device_seen = false;
+        std::string expected_device;
         bool diagnostics = false, cpu_diagnostics = false;
         bool backend_seen = false, threads_seen = false;
         bool quantity_seen = false;
@@ -81,6 +109,20 @@ int main(int argc, char** argv) {
                 if (value == 0 || value > static_cast<std::uint64_t>((std::numeric_limits<int>::max)()))
                     throw std::invalid_argument("Threads must be a positive int");
                 threads = static_cast<int>(value);
+            } else if (option == "--cuda-device") {
+                if (cuda_device_seen || i + 1 >= argc)
+                    throw std::invalid_argument("Missing or duplicate --cuda-device");
+                const auto value = positive_integer(argv[++i]);
+                if (value > static_cast<std::uint64_t>((std::numeric_limits<int>::max)()))
+                    throw std::invalid_argument("CUDA device ordinal is out of range");
+                cuda_device = static_cast<int>(value);
+                cuda_device_seen = true;
+            } else if (option == "--cuda-device-id") {
+                if (!expected_device.empty() || i + 1 >= argc)
+                    throw std::invalid_argument("Missing or duplicate --cuda-device-id");
+                expected_device = argv[++i];
+                if (expected_device.size() != 32 || expected_device.find_first_not_of("0123456789abcdef") != std::string::npos)
+                    throw std::invalid_argument("Expected a lowercase CUDA device ID of 32 hexadecimal digits");
             } else if (option == "--cuda-mode") {
                 if (cuda_mode_seen || i + 1 >= argc)
                     throw std::invalid_argument("Missing or duplicate --cuda-mode");
@@ -107,8 +149,10 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("--cpu-diagnostics requires a CPU backend and --json");
         if ((threads_seen || sort_threads) && backend != "openmp")
             throw std::invalid_argument("--threads requires the openmp backend");
-        if ((cuda_mode_seen || batch_seen || diagnostics) && backend != "cuda")
-            throw std::invalid_argument("--cuda-mode and --batch-size require the cuda backend");
+        if ((cuda_mode_seen || batch_seen || diagnostics || cuda_device_seen || !expected_device.empty()) && backend != "cuda")
+            throw std::invalid_argument("CUDA options require the cuda backend");
+        if (!expected_device.empty() && !cuda_device_seen)
+            throw std::invalid_argument("--cuda-device-id requires --cuda-device");
         if ((cuda_mode == "hybrid") != batch_seen)
             throw std::invalid_argument("--batch-size is required only with --cuda-mode hybrid");
 #ifndef MC_HAS_OPENMP
@@ -179,7 +223,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<mc::Engine> engine;
 #ifdef MC_HAS_CUDA
         if (backend == "cuda") engine = std::make_unique<mc::CudaEngine>(
-            cuda_mode == "hybrid" ? mc::CudaMode::Hybrid : mc::CudaMode::FullDevice, batch_size, diagnostics);
+            cuda_mode == "hybrid" ? mc::CudaMode::Hybrid : mc::CudaMode::FullDevice,
+            batch_size, diagnostics, cuda_device, expected_device);
         else
 #endif
 #ifdef MC_HAS_OPENMP

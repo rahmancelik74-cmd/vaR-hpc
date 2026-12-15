@@ -98,9 +98,14 @@ class LocalAppContract(unittest.TestCase):
         self.app.datasets['test-settings'] = {'public':{}, 'imports':[]}
         try:
             for change in ({'scenarios':0}, {'seed':'18446744073709551616'}, {'horizon_days':0},
-                           {'engines':[{'backend':'serial','threads':2}]}, {'engines':[{'backend':'cuda','mode':'hybrid'}]}):
+                           {'engines':[{'backend':'serial','threads':2}]},
+                           {'engines':[{'backend':'cuda','mode':'hybrid'}]},
+                           {'engines':[{'backend':'cuda','mode':'full-device','batch_size':512}]},
+                           {'engines':[{'backend':'cuda','mode':'automatic'}]}):
                 request = self.settings('test-settings') | change
-                self.assertEqual(self.job('/api/run',request)['state'], 'failed')
+                with patch.object(self.app, 'process', wraps=self.app.process) as process:
+                    self.assertEqual(self.job('/api/run',request)['state'], 'failed')
+                    process.assert_not_called()
             saved = self.app.capabilities['cuda']
             self.app.capabilities['cuda'] = {'available':False}
             try:
@@ -110,6 +115,35 @@ class LocalAppContract(unittest.TestCase):
                 self.app.capabilities['cuda'] = saved
         finally:
             del self.app.datasets['test-settings']
+
+    def test_simulated_devices_and_thread_limits(self):
+        devices = {0: {'ordinal': 0, 'id': '0'*32}, 2: {'ordinal': 2, 'id': '2'*32}}
+        with patch.object(self.app, 'devices', devices), patch.dict(self.app.capabilities, cuda={'available': True}):
+            for ordinal in (0, 2):
+                options = self.app.engine_options([{'backend':'cuda', 'device':ordinal}])
+                self.assertEqual(options['cuda'][1], ['--backend', 'cuda', '--cuda-mode', 'full-device',
+                                                     '--cuda-device', str(ordinal), '--cuda-device-id', str(ordinal)*32])
+            for malformed in (None, '0', -1, True, 0.0, 1, 2**31):
+                with self.assertRaisesRegex(ValueError, 'CUDA device'):
+                    self.app.engine_options([{'backend':'cuda', 'device':malformed}])
+            for count in (0, 11, '2', True):
+                with self.assertRaisesRegex(ValueError, 'Sort team bound'):
+                    self.app.engine_options([{'backend':'openmp','threads':1,'sort_threads':count}])
+
+    @unittest.skipUnless(os.name == 'nt', 'Existing importer requires Windows PowerShell')
+    def test_changed_device_keeps_cpu_result(self):
+        dataset = self.job('/api/data', {'example': 'single'})
+        self.assertEqual(dataset['state'], 'completed')
+        device = {'ordinal': 1, 'id': '1'*32, 'name': 'Simulated GPU'}
+        payload = self.settings(dataset['id']) | {'engines': [{'backend':'serial'}, {'backend':'cuda','device':1}]}
+        with patch.object(self.app, 'devices', {1: device}), patch.dict(self.app.capabilities, cuda={'available': True, 'reason': 'Test double'}), patch.object(
+                self.app, 'enumerate_devices', return_value=[device | {'id':'2'*32}]):
+            job = self.job('/api/run', payload)
+        self.assertEqual(job['state'], 'partial')
+        self.assertEqual([r['variant'] for r in job['results']], ['serial'])
+        self.assertEqual(job['engine_status'][-1]['state'], 'failed')
+        self.assertIn('changed', job['engine_status'][-1]['error'])
+        self.assertEqual(self.request('/api/jobs/'+job['id']+'/csv')[0], 200)
 
     def test_process_failure_timeout_and_cancellation(self):
         with self.assertRaisesRegex(ValueError, 'Engine execution failed'):
@@ -163,11 +197,20 @@ class LocalAppContract(unittest.TestCase):
             dataset = self.job('/api/data', example(count))
             self.assertEqual(dataset['state'],'completed',dataset)
             request = self.settings(dataset['id'])
-            request['engines'] += [{'backend':'openmp','threads':1}] if self.app.capabilities['openmp']['available'] else []
+            if self.app.capabilities['openmp']['available']:
+                request['engines'] += [{'backend':'openmp','threads':1}, {'backend':'openmp','threads':1,'sort_threads':2}]
             if self.app.capabilities['cuda']['available']:
-                request['engines'] += [{'backend':'cuda','mode':'full-device'}, {'backend':'cuda','mode':'hybrid','batch_size':257}]
+                request['engines'] += [{'backend':'cuda','mode':'full-device','device':next(iter(self.app.devices))}]
             job = self.job('/api/run', request)
             self.assertEqual(job['state'],'completed',job)
+            self.assertEqual(job['provenance']['data_type'], 'synthetic')
+            self.assertEqual(job['provenance']['origin'], 'upload')
+            self.assertEqual(job['provenance']['assets'][0]['returns_count'], 4)
+            self.assertIn('price_preview', dataset['dataset'])
+            self.assertNotIn('price_preview', job['provenance'])
+            if self.app.capabilities['openmp']['available']:
+                self.assertEqual(job['results'][1]['estimates'], job['results'][2]['estimates'])
+                self.assertEqual([r['variant'] for r in job['results'][1:3]], ['openmp-classic', 'openmp-parallel-sort'])
             folder = self.app.session/job['id']
             for config, actual in zip(request['engines'], job['results']):
                 if count == 1:
@@ -177,32 +220,35 @@ class LocalAppContract(unittest.TestCase):
                     prefix = ['--portfolio',str(folder/'portfolio.txt'),'10003',request['seed']]
                 args = ['--backend',config['backend']]
                 if config['backend']=='openmp': args += ['--threads','1']
+                if 'sort_threads' in config: args += ['--sort-threads', str(config['sort_threads'])]
                 if config['backend']=='cuda':
-                    args += ['--cuda-mode',config['mode']]
-                    if config['mode']=='hybrid': args += ['--batch-size','257']
+                    args += ['--cuda-mode',config['mode'],'--cuda-device',str(config['device'])]
                 direct = json.loads(subprocess.check_output([str(self.exe)]+prefix+args+['--json']))
+                if direct.get('portfolio'):
+                    for asset in direct['portfolio']['assets']:
+                        del asset['initial_price']
                 for key in ('estimates','model','portfolio','seed','scenarios','backend','calibration'):
                     self.assertEqual(actual.get(key),direct.get(key),key)
-                if config.get('mode') == 'hybrid' and count == 2:
-                    self.assertEqual(actual['cuda']['mode'], 'hybrid')
-                    self.assertEqual(actual['cuda']['requested_batch_size'], 257)
-                    self.assertEqual(actual['cuda']['effective_batch_size'], 257)
-                    self.assertEqual(actual['cuda']['batch_count'], 39)
-                    self.assertEqual(actual['scenarios'] % 257, 237)
+                if direct['cuda']:
+                    self.assertEqual(actual['cuda']['device_ordinal'], config['device'])
+                    self.assertEqual(actual['cuda']['device'], direct['cuda']['device'])
+                self.assertEqual(actual['speedup_vs_serial'], job['results'][0]['end_to_end_ms']/actual['end_to_end_ms'])
             for extension in ('json','csv'):
                 status, data = self.request('/api/jobs/'+job['id']+'/'+extension)
                 self.assertEqual(status,200)
                 self.assertIn(b'provenance',data)
+                for token in (b'price_preview', b'initial_price', b'source_url', b'batch_size'):
+                    self.assertNotIn(token, data)
                 if extension == 'json':
                     downloaded = json.loads(data)
-                    self.assertEqual(downloaded['settings'], request)
+                    self.assertEqual(downloaded['settings']['engines'], request['engines'])
                     self.assertEqual(downloaded['results'], job['results'])
                 else:
                     rows = list(csv.DictReader(io.StringIO(data.decode('ascii'))))
                     expected = [(r, e) for r in job['results'] for e in r['estimates']]
                     self.assertEqual(len(rows), len(expected))
                     for row, (result, estimate) in zip(rows, expected):
-                        self.assertEqual(json.loads(row['settings_json']), request)
+                        self.assertEqual(json.loads(row['settings_json']), job['settings'])
                         self.assertEqual(float(row['mc_var']), estimate['mc_var'])
                         self.assertEqual(float(row['engine_ms']), result['end_to_end_ms'])
                         self.assertEqual(row['seed'], request['seed'])

@@ -569,3 +569,20 @@ h1 {
   max-width:100%;
   overflow-wrap:anywhere;
 }
+.hardware { padding: 12px 14px; background: var(--paper, #f6f7fa); border: 1px solid #d5d9e2; border-radius: 8px; margin: 14px 0; }
+#preview, #result-body { overflow-wrap: anywhere; }
+#reset { margin-top: 12px; }
+.gpu-result { margin: 18px 0; padding: 14px 18px; border: 1px solid #a5b0da; border-left: 4px solid #4f60a6; border-radius: 8px; background: #f4f6ff; }
+.gpu-result h3, .runtime-chart h3 { margin-top: 0; }
+.gpu-result p { margin: 7px 0; }
+.runtime-chart { margin: 18px 0; padding: 14px; border: 1px solid #d5d9e2; border-radius: 8px; }
+.runtime-row { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(45px, 2fr) auto; align-items: center; gap: 12px; padding: 6px 0; }
+.runtime-row meter { width: 100%; height: 18px; }
+.runtime-row.gpu { color: #394a89; }
+.runtime-row meter::-webkit-meter-optimum-value { background: #546e58; }
+.runtime-row.gpu meter::-webkit-meter-optimum-value { background: #4f60a6; }
+.table-wrap:focus-visible { outline: 2px solid #4f60a6; outline-offset: 2px; }
+@media (max-width: 540px) {
+  .runtime-row { grid-template-columns: minmax(0,1fr) auto; gap: 4px 10px; }
+  .runtime-row meter { grid-column: 1 / -1; grid-row: 2; }
+}

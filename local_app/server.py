@@ -30,6 +30,14 @@ MAX_FILE = 1024 * 1024
 MAX_BODY = 8 * 1024 * 1024
 DISK_LIMIT = 512 * 1024 * 1024
 TIMEOUT = 120
+DAYS_PER_YEAR = 252
+MAX_SORT_THREADS = 10
+ENGINE_NAMES = {
+    'serial': 'Serial CPU',
+    'openmp-classic': 'OpenMP Classic',
+    'openmp-parallel-sort': 'OpenMP Parallel Sort',
+    'cuda': 'CUDA Full Device',
+}
 CALENDAR = ROOT/'data/calendars/nasdaq-us-equities-2023-2025.json'
 STATIC = Path(__file__).parent/'static'
 
@@ -73,6 +81,42 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding='ascii')
 
 
+def cpu_model():
+    if os.name == 'nt':
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DESCRIPTION\System\CentralProcessor\0') as key:
+                return winreg.QueryValueEx(key, 'ProcessorNameString')[0].strip() or None
+        except OSError:
+            return None
+    try:
+        for line in Path('/proc/cpuinfo').read_text().splitlines():
+            name, _, value = line.partition(':')
+            if name.strip() == 'model name':
+                return value.strip() or None
+    except OSError:
+        pass
+    return None
+
+
+def display_metadata(value):
+    # Display declared names, omitting path-like strings and account identifiers.
+    if isinstance(value, str) and not re.search(r'[/\\@\x00-\x1f]|https?:', value, re.I):
+        return value.strip()[:160] or None
+    return None
+
+
+def single_statistics(rows):
+    mean = m2 = 0.0
+    for n, (previous, current) in enumerate(zip(rows, rows[1:]), 1):
+        value = math.log(current[1]) - math.log(previous[1])
+        delta = value - mean
+        mean += delta/n
+        m2 += delta*(value-mean)
+    variance = m2/(len(rows)-2)
+    return mean, variance, mean*DAYS_PER_YEAR + .5*variance*DAYS_PER_YEAR, math.sqrt(variance*DAYS_PER_YEAR)
+
+
 class Cancelled(Exception):
     pass
 
@@ -85,13 +129,25 @@ class Application:
         require(self.executable.is_file(), 'Configured executable does not exist')
         if package:
             manifest = package
-            require(package['edition'] == 'cpu' and package['configuration'] == 'Release', 'Invalid CPU package')
+            require(package['edition'] in ('cpu', 'cuda-local') and package['configuration'] == 'Release', 'Invalid Release package')
         else:
             manifest = cal.read_json(self.executable.parent/'local-app-build.json')
             require(manifest['configuration'] == 'Release' and manifest['source_sha256'] == source_hash()
                     and manifest['executable_sha256'] == cal.digest(self.executable),
                     'Executable/source build fingerprint mismatch; run the default startup command to rebuild')
         self.build = manifest
+        self.cuda_executable = (self.executable.with_name('mc_var_cuda.exe')
+                                if package and package['edition'] == 'cuda-local' else self.executable)
+        self.cuda_environment = None
+        if self.cuda_executable != self.executable:
+            toolkit = os.environ.get('CUDA_PATH')
+            if toolkit:
+                root = Path(toolkit)
+                if root.is_absolute():
+                    for folder in (root/'bin/x64', root/'bin'):
+                        if all((folder/name).is_file() for name in manifest['cuda_external_dlls']):
+                            self.cuda_environment = os.environ | {'PATH': str(folder)+os.pathsep+os.environ.get('PATH', '')}
+                            break
         self.identity = {'sha256': cal.digest(self.executable), 'source_sha256': manifest.get('source_sha256'), 'configuration': 'Release',
                          'adapter_sha256': cal.digest(__file__), 'calibrator_sha256': cal.digest(cal.__file__),
                          'calendar_sha256': cal.digest(CALENDAR)}
@@ -106,7 +162,21 @@ class Application:
         self.session = self.home/secrets.token_hex(12)
         self.session.mkdir()
         self.capabilities = {}
-        for backend in ('serial', 'openmp', 'cuda'):
+        self.hardware = {'cpu_model': cpu_model(), 'logical_processors': os.cpu_count()}
+        build_flags = json.loads(self.process([str(self.executable), '--app-capabilities'], None))
+        self.hardware.update(build_flags)
+        self.hardware['cuda_built'] |= bool(package and package['edition'] == 'cuda-local')
+        self.devices = {}
+        self.cuda_reason = 'This build includes CPU engines only.'
+        if self.hardware['cuda_built']:
+            self.cuda_reason = 'No visible CUDA device was reported.'
+            try:
+                self.devices = {d['ordinal']: d for d in self.enumerate_devices(None)}
+            except (ProcessFailure, ValueError):
+                self.cuda_reason = 'CUDA discovery failed. Check the installed CUDA runtime and NVIDIA driver.'
+        self.capabilities['cuda'] = {'available': bool(self.devices),
+                                     'reason': 'Visible CUDA devices detected.' if self.devices else self.cuda_reason}
+        for backend in ('serial', 'openmp'):
             try:
                 argv = [str(self.executable), '8', '42', '--backend', backend]
                 if backend == 'openmp':
@@ -114,16 +184,27 @@ class Application:
                 value = self.process(argv+['--json'], None)
                 json.loads(value)
                 self.capabilities[backend] = {'available': True, 'reason': 'Startup execution probe passed'}
-            except Exception as exc:
+            except Exception:
                 (self.session/('startup-'+backend+'-exception.txt')).write_text(traceback.format_exc(), encoding='utf-8')
                 self.capabilities[backend] = {'available': False, 'reason': 'Startup execution probe failed. Review private local diagnostics.'}
         require(self.capabilities['serial']['available'], 'Serial executable probe failed')
+
+    def enumerate_devices(self, job):
+        return json.loads(self.process([str(self.cuda_executable), '--list-cuda-devices'], job,
+                                       operation='CUDA device discovery'))
+
+    def public_hardware(self):
+        return self.hardware | {'devices': [{k: v for k, v in device.items() if k != 'id'}
+                                             for device in self.devices.values()],
+                                'cuda_available': self.capabilities['cuda']['available'],
+                                'cuda_reason': self.capabilities['cuda']['reason']}
 
     def process(self, argv, job, raw=False, operation='Engine execution', error_report=None):
         if job and job['cancel'].is_set():
             raise Cancelled()
         try:
             process = subprocess.Popen(argv, cwd=self.workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env=self.cuda_environment if argv[0] == str(self.cuda_executable) else None,
                                        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
                                        start_new_session=os.name != 'nt')
         except OSError as exc:
@@ -207,19 +288,23 @@ class Application:
                     if job['cancel'].is_set():
                         raise Cancelled()
                     self.datasets[job['id']] = result
-                    job['dataset'] = result['public']
+                    job['dataset'] = result['public'] | {'id': job['id'], 'price_preview': result['price_preview']}
             else:
                 self.analyze(payload, job)
             with self.lock:
                 if job['cancel'].is_set():
                     raise Cancelled()
-                job['state'] = 'completed'
+                final_state = ('partial' if job['results'] else 'failed') if job.get('engine_failed') else 'completed'
         except Cancelled:
             with self.lock:
-                job['state'] = 'cancelled'
+                final_state = 'cancelled'
+                if 'engine_status' in job:
+                    for item in job['engine_status']:
+                        if item['state'] in ('pending', 'running'):
+                            item['state'] = 'cancelled'
         except Exception as exc:
             with self.lock:
-                job['state'] = 'failed'
+                final_state = 'failed'
                 try:
                     (self.session/(job['id']+'-exception.txt')).write_text(traceback.format_exc(), encoding='utf-8')
                 except OSError:
@@ -231,9 +316,15 @@ class Application:
                     'Analysis failed. Check the settings and try again. Private local job diagnostics contain details.')
         finally:
             with self.lock:
+                job['state'] = final_state
+                if job['results']:
+                    self.add_speedups(job)
                 job['elapsed_ms'] = (time.monotonic()-job['started'])*1000
                 try:
-                    write_json(self.session/(job['id']+'-job.json'), self.snapshot(job))
+                    record = self.snapshot(job)
+                    if 'dataset' in record:
+                        record['dataset'] = {k: v for k, v in record['dataset'].items() if k != 'price_preview'}
+                    write_json(self.session/(job['id']+'-job.json'), record)
                 except OSError as exc:
                     job['state'] = 'failed'
                     job['error'] = 'Cannot save the local job record. Check available disk space and try again.'
@@ -242,7 +333,11 @@ class Application:
 
     def snapshot(self, job):
         with self.lock:
-            return {k: v for k, v in job.items() if k not in ('cancel', 'process', 'started')} | {
+            record = {k: v for k, v in job.items() if k not in ('cancel', 'process', 'started', 'engine_failed')}
+            record['results'] = list(job['results'])
+            if 'engine_status' in job:
+                record['engine_status'] = [item.copy() for item in job['engine_status']]
+            return record | {
                 'elapsed_ms': job.get('elapsed_ms', (time.monotonic()-job['started'])*1000)}
 
     def cancel(self, ident):
@@ -254,7 +349,8 @@ class Application:
 
     def validate_data(self, payload, job):
         require(len(self.datasets) < 12, 'Dataset limit reached; restart the application')
-        if 'example' in payload:
+        origin = 'example' if 'example' in payload else 'upload'
+        if origin == 'example':
             require(payload['example'] in ('single', 'portfolio'), 'Unknown example')
             payload = cal.read_json(ROOT/'local_app/examples'/('request-'+payload['example']+'.json'))
             for item in payload['assets']:
@@ -270,7 +366,7 @@ class Application:
         require(isinstance(assets, list) and 1 <= len(assets) <= 5, 'Supply 1..5 assets')
         folder = self.session/job['id']
         folder.mkdir()
-        imports, previews, declarations = [], [], []
+        imports, previews, declarations, manifests, columns, summaries = [], [], [], [], [], []
         for i, item in enumerate(assets):
             require(item.get('format') in ('existing_csv', 'kibot_daily'), 'Unsupported file format')
             quantity = positive(item.get('quantity'))
@@ -316,19 +412,88 @@ class Application:
                     'Missing/unexpected Nasdaq sessions. Supply every expected trading session in the selected interval; no filling or reordering is allowed.')
             declarations.append(metadata)
             imports.append({'import': str(imported), 'quantity': quantity})
-            previews.append({'symbol': metadata['symbol'], 'quantity': quantity, 'rows': rows,
-                             'manifest': cal.read_json(imported/'manifest.json')})
+            manifest = cal.read_json(imported/'manifest.json')
+            manifests.append(manifest)
+            columns.append([price for _, price in rows])
+            mean, variance, drift, volatility = single_statistics(rows)
+            summaries.append(dict(symbol=metadata['symbol'], name=display_metadata(metadata.get('asset_name')),
+                                  quantity=quantity, observations=len(rows), returns_count=len(rows)-1,
+                                  first_date=rows[0][0], last_date=rows[-1][0], mean_log_return=mean,
+                                  sample_log_variance=variance, drift_annual=drift, volatility_annual=volatility,
+                                  excluded_outside_interval=manifest['excluded_outside_requested_range']))
+            edge = min(3, len(rows)//2)
+            previews.append(dict(symbol=metadata['symbol'], first=rows[:edge], last=rows[-edge:],
+                                 omitted=len(rows)-2*edge))
         require(len({m['symbol'] for m in declarations}) == len(declarations), 'Duplicate asset identity')
         for key in ('currency', 'source_name', 'price_adjustment_policy', 'close_definition', 'data_kind'):
             require(len({m[key] for m in declarations}) == 1, 'Incompatible '+key)
-        public = {'id': job['id'], 'unit': declarations[0]['currency'], 'assets': previews,
-                  'start': start, 'end': end, 'calendar': 'nasdaq-2023-2025',
+        correlation = None
+        if len(columns) > 1:
+            ordered = sorted(zip(summaries, columns), key=lambda pair: pair[0]['symbol'])
+            summaries, columns = map(list, zip(*ordered))
+            try:
+                stats = cal.statistics(columns, DAYS_PER_YEAR, 1)
+            except ValueError as exc:
+                raise UserError('Portfolio calibration failed. Check positive variance and nonsingular correlation.',
+                                'calibration_failed') from exc
+            correlation = stats['correlation']
+            for i, asset in enumerate(summaries):
+                asset.update(mean_log_return=stats['mean_log_returns'][i],
+                             sample_log_variance=stats['sample_covariance'][i][i],
+                             drift_annual=stats['drift_annual'][i], volatility_annual=stats['volatility_annual'][i])
+        declaration = declarations[0]
+        public = {'unit': declaration['currency'], 'assets': summaries, 'origin': origin,
+                  'data_type': {'artificial_fixture': 'synthetic', 'historical_provider': 'real'}.get(declaration['data_kind'], 'unknown'),
+                  'source': display_metadata(declaration['source_name']),
+                  'adjustment_policy': declaration['price_adjustment_policy'],
+                  'start': summaries[0]['first_date'], 'end': summaries[0]['last_date'],
+                  'calendar': 'nasdaq-2023-2025', 'days_per_year': DAYS_PER_YEAR,
+                  'aligned_observations': len(expected), 'aligned_returns': len(expected)-1,
+                  'correlation': correlation,
                   'calendar_sha256': cal.digest(CALENDAR),
-                  'provenance_status': 'User declarations; not independently authenticated. Calendar sequence and exact-byte hashes checked locally.',
-                  'declarations': declarations}
-        return {'public': public, 'imports': imports, 'folder': folder}
+                  'provenance_status': 'Metadata declarations are validated locally. Provider authenticity is unverified.'}
+        return {'public': public, 'imports': imports, 'manifests': manifests, 'price_preview': previews,
+                'requested_start': start, 'requested_end': end}
+
+    def engine_options(self, configs):
+        require(isinstance(configs, list) and 1 <= len(configs) <= 4, 'Select 1..4 engine configurations')
+        options = {}
+        for config in configs:
+            require(isinstance(config, dict), 'Invalid engine configuration')
+            backend = config.get('backend')
+            require(isinstance(backend, str) and backend in self.capabilities, 'Unknown engine configuration')
+            args = ['--backend', backend]
+            allowed, variant = {'backend'}, backend
+            if backend == 'openmp':
+                allowed.add('threads')
+                threads = integer(config.get('threads'), 1, min(32, os.cpu_count() or 1), 'Generation threads')
+                args += ['--threads', str(threads)]
+                variant = 'openmp-classic'
+                if 'sort_threads' in config:
+                    allowed.add('sort_threads')
+                    variant = 'openmp-parallel-sort'
+                    args += ['--sort-threads', str(integer(config['sort_threads'], 1, MAX_SORT_THREADS, 'Sort team bound'))]
+            if backend == 'cuda':
+                allowed.update(('mode', 'device'))
+                require(set(config) <= allowed and config.get('mode', 'full-device') == 'full-device',
+                        'CUDA Full Device is the only GPU configuration. Unsupported CUDA options were supplied.')
+            require(set(config) <= allowed, 'Incompatible engine options')
+            capability = self.capabilities[backend]
+            require(capability['available'], f'{ENGINE_NAMES[variant]} is unavailable. '+capability.get('reason', ''))
+            require(variant not in options, 'Select each engine configuration at most once')
+            device = None
+            if backend == 'cuda':
+                ordinal = integer(config.get('device'), 0, 2**31-1, 'CUDA device ordinal')
+                require(ordinal in self.devices, 'Selected CUDA device is unavailable. Restart the application to refresh devices.')
+                device = self.devices[ordinal]
+                args += ['--cuda-mode', 'full-device', '--cuda-device', str(ordinal), '--cuda-device-id', device['id']]
+                config = config | {'mode': 'full-device'}
+            options[variant] = (config, args, device)
+        return options
 
     def analyze(self, payload, job):
+        require(set(payload) <= {'dataset', 'scenarios', 'seed', 'horizon_days', 'engines'},
+                'Unsupported analysis fields. CUDA Full Device is the only GPU configuration.')
         dataset = self.datasets.get(payload.get('dataset'))
         require(dataset is not None, 'Validate a dataset first')
         n = integer(payload.get('scenarios'), 1, 10000000, 'Scenarios')
@@ -336,63 +501,94 @@ class Application:
         require(isinstance(seed, str) and re.fullmatch('[0-9]{1,20}', seed) and int(seed) <= 2**64-1,
                 'Seed must be an unsigned 64-bit integer')
         horizon = integer(payload.get('horizon_days'), 1, 2520, 'Horizon trading days')
-        configs = payload.get('engines')
-        require(isinstance(configs, list) and 1 <= len(configs) <= 4, 'Select 1..4 engine configurations')
-        options = []
-        for config in configs:
-            require(isinstance(config, dict), 'Invalid engine configuration')
-            backend = config.get('backend')
-            require(backend in self.capabilities and self.capabilities[backend]['available'], 'Selected backend is unavailable')
-            args = ['--backend', backend]
-            allowed = {'backend'}
-            if backend == 'openmp':
-                allowed.add('threads')
-                threads = integer(config.get('threads'), 1, min(32, os.cpu_count() or 1), 'OpenMP threads')
-                args += ['--threads', str(threads)]
-            if backend == 'cuda':
-                allowed.add('mode')
-                mode = config.get('mode')
-                require(mode in ('full-device', 'hybrid'), 'Select a CUDA mode explicitly')
-                args += ['--cuda-mode', mode]
-                if mode == 'hybrid':
-                    allowed.add('batch_size')
-                    args += ['--batch-size', str(integer(config.get('batch_size'), 1, 10000000, 'CUDA batch size'))]
-            require(set(config) <= allowed, 'Incompatible engine options')
-            options.append(args)
+        options = self.engine_options(payload.get('engines'))
         require(cal.digest(CALENDAR) == dataset['public']['calendar_sha256'], 'Calendar changed; validate data again')
-        for preview, item in zip(dataset['public']['assets'], dataset['imports']):
+        for item, manifest in zip(dataset['imports'], dataset['manifests']):
             for name, key in (('raw.csv', 'raw_sha256'), ('source-metadata.json', 'source_metadata_sha256'),
                               ('prices.csv', 'converted_sha256')):
-                require(cal.digest(Path(item['import'])/name) == preview['manifest'][key],
+                require(cal.digest(Path(item['import'])/name) == manifest[key],
                         'Stored import hash mismatch; validate original files again')
         folder = self.session/job['id']
         folder.mkdir()
-        request = {'start': dataset['public']['start'], 'end': dataset['public']['end'], 'calendar': str(CALENDAR),
-                   'frequency': 'daily', 'days_per_year': 252, 'horizon_days': horizon, 'assets': dataset['imports']}
+        request = {'start': dataset['requested_start'], 'end': dataset['requested_end'], 'calendar': str(CALENDAR),
+                   'frequency': 'daily', 'days_per_year': DAYS_PER_YEAR, 'horizon_days': horizon, 'assets': dataset['imports']}
         write_json(folder/'calibration-request.json', request)
         if len(request['assets']) == 1:
             item = request['assets'][0]
-            prefix = ['--csv', str(Path(item['import'])/'prices.csv'), str(n), seed, str(horizon), '252',
+            prefix = ['--csv', str(Path(item['import'])/'prices.csv'), str(n), seed, str(horizon), str(DAYS_PER_YEAR),
                       '--quantity', str(item['quantity'])]
         else:
             try:
-                calibration, text = cal.calibrate(folder/'calibration-request.json')
+                calibration, portfolio_text = cal.calibrate(folder/'calibration-request.json')
             except ValueError as exc:
                 raise UserError('Portfolio calibration failed. Check aligned observations, positive variance and nonsingular correlation; private diagnostics contain details.', 'calibration_failed') from exc
-            (folder/'portfolio.txt').write_text(text, encoding='ascii')
+            (folder/'portfolio.txt').write_text(portfolio_text, encoding='ascii')
             write_json(folder/'calibration.json', calibration)
             prefix = ['--portfolio', str(folder/'portfolio.txt'), str(n), seed]
-        write_json(folder/'settings.json', payload)
-        for index, args in enumerate(options):
-            output = self.process([str(self.executable)]+prefix+args+['--json'], job, raw=True)
-            (folder/('engine-'+str(index)+'.json')).write_bytes(output)
-            result = json.loads(output)
+        settings = {'scenarios': n, 'seed': str(int(seed)), 'horizon_days': horizon, 'days_per_year': DAYS_PER_YEAR,
+                    'engines': [option[0] for option in options.values()]}
+        write_json(folder/'settings.json', settings)
+        hardware = self.public_hardware()
+        statuses = {v: {'variant': v, 'name': name, 'state': 'pending' if v in options else 'not-selected'}
+                    for v, name in ENGINE_NAMES.items()}
+        if not hardware['cuda_available']:
+            statuses['cuda'].update(state='unavailable', error=hardware['cuda_reason'])
+        if 'cuda' in options:
+            statuses['cuda']['requested_device'] = options['cuda'][0]['device']
+        with self.lock:
+            job.update(settings=settings, provenance=dataset['public'], build=self.identity, hardware=hardware,
+                       engine_status=list(statuses.values()),
+                       timing_notice='Each engine runs in a fresh process. Engine runtime covers allocation, generation, simulation, sorting and cleanup. Application elapsed includes calibration, process startup and all selected runs. Comparisons are illustrative. Equal seeds across engines do not imply equal samples.')
+        for index, (variant, (_, args, device)) in enumerate(options.items()):
+            status = statuses[variant]
+            executable = self.cuda_executable if device else self.executable
             with self.lock:
-                job['results'].append(result)
-        job['settings'] = payload
-        job['provenance'] = dataset['public']
-        job['build'] = self.identity
-        job['timing_notice'] = 'Fresh child process per engine; engine wall time excludes calibration and output. Application elapsed includes validation of settings, calibration, process startup and sequential runs. Illustrative, not a formal benchmark or statistical acceptance.'
+                if job['cancel'].is_set():
+                    raise Cancelled()
+                status['state'] = 'running'
+            try:
+                if device:
+                    current = {d['ordinal']: d for d in self.enumerate_devices(job)}
+                    if current.get(device['ordinal']) != device:
+                        raise UserError('Selected CUDA device changed or is unavailable. Restart the application to refresh devices.')
+                output = self.process([str(executable)]+prefix+args+['--json'], job,
+                                      operation=ENGINE_NAMES[variant]+' execution')
+                result = json.loads(output)
+                if device:
+                    cuda = result['cuda']
+                    require(cuda['mode'] == 'full-device' and cuda['device_ordinal'] == device['ordinal']
+                            and cuda['device_id'] == device['id'] and cuda['device'] == device['name'],
+                            'CUDA execution returned an unexpected device or configuration.')
+                    result['cuda'] = {k: cuda[k] for k in ('mode', 'device', 'device_ordinal', 'compute_major',
+                                                          'compute_minor', 'total_vram_bytes', 'cub_version')}
+                if result.get('portfolio'):
+                    for asset in result['portfolio']['assets']:
+                        asset.pop('initial_price', None)
+                result.update(variant=variant, name=ENGINE_NAMES[variant], executable_sha256=cal.digest(executable))
+                write_json(folder/('engine-'+str(index)+'.json'), result)
+                with self.lock:
+                    job['results'].append(result)
+                    status['state'] = 'completed'
+            except (UserError, ValueError) as exc:
+                message = str(exc) if isinstance(exc, UserError) else 'Engine output is invalid. Review private local diagnostics.'
+                with self.lock:
+                    status.update(state='failed', error=message)
+                    job['error'] = message
+                    job['engine_failed'] = True
+
+    def add_speedups(self, job):
+        times = {r['variant']: r['end_to_end_ms'] for r in job['results']}
+        rows = []
+        for result in job['results']:
+            ratios = {}
+            elapsed = result['end_to_end_ms']
+            for field, baseline in (('speedup_vs_serial', 'serial'),
+                                    ('speedup_vs_parallel_sort', 'openmp-parallel-sort')):
+                reference = times.get(baseline, 0)
+                ratio = reference/elapsed if elapsed > 0 and reference > 0 else None
+                ratios[field] = ratio if ratio is not None and math.isfinite(ratio) else None
+            rows.append(result | ratios)
+        job['results'] = rows
 
 
 class Server(ThreadingHTTPServer):
@@ -444,27 +640,36 @@ class Handler(BaseHTTPRequestHandler):
             app = self.server.app
             if self.path == '/api/info':
                 self.reply(200, {'engines': app.capabilities, 'max_threads': min(32, os.cpu_count() or 1),
+                                 'max_sort_threads': MAX_SORT_THREADS, 'hardware': app.public_hardware(),
                                  'max_file_bytes': MAX_FILE, 'build': app.identity})
             elif self.path.startswith('/api/jobs/'):
                 parts = self.path.split('/')
                 job = app.jobs[parts[3]]
                 result = app.snapshot(job)
                 if len(parts) == 5:
-                    require(result['state'] == 'completed' and result['kind'] == 'run', 'Completed result required')
+                    require(result['state'] in ('completed', 'partial') and result['kind'] == 'run', 'Completed result required')
                     require(parts[4] in ('json', 'csv'), 'Unknown download format')
                     if parts[4] == 'json':
                         self.reply(200, result, download='analysis.json')
                     else:
                         out = io.StringIO(newline='')
                         writer = csv.writer(out)
-                        writer.writerow(['backend', 'mode', 'confidence', 'mc_var', 'analytical_var', 'V0', 'unit', 'N', 'seed', 'engine_ms', 'application_ms', 'settings_json', 'provenance_json', 'build_json'])
+                        writer.writerow(['backend', 'mode', 'confidence', 'mc_var', 'analytical_var', 'V0', 'unit', 'N', 'seed', 'engine_ms', 'application_ms', 'settings_json', 'provenance_json', 'build_json',
+                                         'variant', 'engine_name', 'generation_threads_requested', 'generation_threads_used', 'sort_team_bound',
+                                         'gpu_name', 'gpu_ordinal', 'speedup_vs_serial', 'speedup_vs_parallel_sort',
+                                         'hardware_json', 'engine_status_json', 'comparison_state', 'engine_sha256'])
                         for r in result['results']:
+                            cuda = r['cuda'] or {}
                             for e in r['estimates']:
-                                writer.writerow([r['backend'], (r['cuda'] or {}).get('mode', ''), e['confidence'], e['mc_var'],
+                                writer.writerow([r['backend'], cuda.get('mode', ''), e['confidence'], e['mc_var'],
                                                  e['analytical_var'], (r.get('portfolio') or r['model'])['initial_value'],
                                                  result['provenance']['unit'], r['scenarios'], r['seed'], r['end_to_end_ms'],
-                                                 result['elapsed_ms'], json.dumps(result['settings']), json.dumps(result['provenance']), json.dumps(result['build'])])
-                        self.reply(200, out.getvalue().encode('ascii'), 'text/csv', 'analysis.csv')
+                                                 result['elapsed_ms'], json.dumps(result['settings']), json.dumps(result['provenance']), json.dumps(result['build']),
+                                                 r['variant'], r['name'], None if cuda else r['requested_threads'],
+                                                 None if cuda else r['threads_used'], None if cuda else r['parallel_sort_threads'] or 1,
+                                                 cuda.get('device'), cuda.get('device_ordinal'), r['speedup_vs_serial'], r['speedup_vs_parallel_sort'],
+                                                 json.dumps(result['hardware']), json.dumps(result['engine_status']), result['state'], r['executable_sha256']])
+                        self.reply(200, out.getvalue().encode('utf-8'), 'text/csv; charset=utf-8', 'analysis.csv')
                 else:
                     require(len(parts) == 4, 'Unknown endpoint')
                     self.reply(200, result)

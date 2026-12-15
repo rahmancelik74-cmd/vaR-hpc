@@ -31,14 +31,10 @@ Windows LOCALAPPDATA location; custom LOCALAPPDATA roots longer than 120 charact
 are unsupported. Deeply nested test extraction/data roots can exceed this limit
 even when spaces and Unicode are handled correctly. No OS long-path setting is changed.
 
-The CPU edition bundles serial/OpenMP and explicitly reports CUDA unavailable.
-CUDA development startup remains available from sources. No optional CUDA binary
-edition is distributed because its redistribution and compatibility conditions
-have not been established for this package. The existing UI, numerical/RNG/quantile/calibration
-contracts and raw export precision are retained. Synthetic examples are original
-redistributable fixtures. Local CSV/metadata contracts and the strictly bounded
-Nasdaq 2023..2025 calendar remain unchanged; no live data or cloud uploads occur.
-See the application guide for model/provenance limitations and a walkthrough.
+The CPU edition bundles Serial CPU and both OpenMP configurations and reports
+CUDA unavailable. A separate machine-local CUDA launcher supports CUDA Full
+Device and explicit physical device selection. Both editions use the same
+numerical contracts, local file validation and redistributable synthetic examples.
 
 ## Contents, startup and shutdown
 
@@ -94,7 +90,7 @@ python -B scripts/check_portable.py results/portable-my-new-build/mc-lab-portabl
 
 Both output directories must be new and under ignored results. No global Python
 package is installed: the builder uses the standard library, an isolated official
-runtime download cache and dedicated existing CPU CMake build directory. It
+runtime download cache and a fresh dedicated CPU CMake build directory. It
 clears compiler flag overrides in its own process, builds CUDA OFF/OpenMP ON,
 compiles the static-CRT launcher and embeds the engine's UTF-8 manifest. An explicit
 allowlist constructs the new staging tree. No private data, results/data-local
@@ -110,7 +106,43 @@ places the staged package files directly at its ZIP root; locally built ZIPs add
 one enclosing folder. The same checker supports both layouts. GitHub artifact
 digests and a checksum computed after download identify the actual delivered ZIP.
 
-Every packaged EXE/DLL/PYD is inspected with dumpbin. The dependency audit rejects
+To build a machine-local CUDA launcher, use a fresh output directory:
+
+```powershell
+python -B scripts/build_portable.py --cuda-local --output results/local-cuda-new
+```
+
+Open `Monte Carlo Lab CUDA Local/Start Monte Carlo Lab CUDA.exe` beside its
+resources. The CUDA edition requires an installed compatible NVIDIA driver and
+CUDA 13.x x64 Toolkit (set `CUDA_PATH` to that installation if needed). It uses
+the installed cudart and cuRAND DLLs. Its launcher directory includes a separate
+CPU executable so the CPU remains usable when CUDA discovery fails. Keep the
+directory local. It has its own launcher mutex and uses
+`%LOCALAPPDATA%/MCLabCudaLocal` for sessions and uploads. The CUDA build produces
+a directory and exact-byte manifest. The CPU edition is the redistributable ZIP.
+
+### Edition-specific notices
+
+The builder renders `THIRD_PARTY_NOTICES.txt` for the chosen edition before
+hashing the package. CPU builds do not inspect CUDA headers or ship CUDA
+license files. The CUDA Local folder includes the unmodified NVIDIA CCCL
+[3.4.3 license](https://github.com/NVIDIA/cccl/blob/v3.4.3/LICENSE) and
+the upstream [CUB](https://github.com/NVIDIA/cccl/blob/v3.4.3/cub/LICENSE.TXT),
+[Thrust](https://github.com/NVIDIA/cccl/blob/v3.4.3/thrust/LICENSE) and
+[libcu++](https://github.com/NVIDIA/cccl/blob/v3.4.3/libcudacxx/LICENSE.TXT)
+texts. Their SHA-256 values are pinned in `scripts/portable_notices.py`.
+The builder reads the actual CUDA object's Ninja dependencies to produce
+`licenses/CCCL-HEADER-NOTICES.txt` with additional file-specific attribution.
+The manifest records input counts by library. They do not measure linked code.
+Review licenses, header exceptions and hashes when changing CCCL versions.
+Run `python -B tests/test_portable_notices.py` for the offline notice checks.
+
+No NVIDIA driver, cuRAND DLL or CUDA runtime DLL is copied into the package.
+The local GPU path uses a separately installed Toolkit. Review the applicable
+[CUDA Toolkit agreement](https://docs.nvidia.com/cuda/eula/) before changing
+that delivery model. The project's MIT terms cover its own material only.
+
+Every packaged EXE/DLL/PYD is inspected with dumpbin. The CPU dependency audit rejects
 unbundled Python/VC/OpenMP/non-OS libraries; only supported Windows system/API-set
 imports may resolve from the OS. No libraries are copied from System32. This is
 stronger than a successful launch on a machine with developer runtimes, but is

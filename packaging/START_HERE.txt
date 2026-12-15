@@ -39,8 +39,9 @@ code-signed: SHA-256 is an integrity check, not authenticated signed provenance.
 Respect Windows/organizational restrictions. Do not disable security protections
 if Windows or your administrator blocks execution.
 
-Data stays local. JSON/CSV downloads are explicit and can contain private source
-prices/provenance; store them appropriately. No telemetry or external uploads.
+Data stays local. JSON/CSV downloads include dataset and analysis summaries with
+declared symbols and provider names. Closing-price rows stay in local previews.
+No telemetry or external uploads.
 VaR may be negative. General portfolio analytical VaR is unavailable. GBM does
 not establish predictive validity or investment suitability. Interactive timings
 are illustrative, not benchmark/statistical acceptance evidence. Engine wall time
@@ -58,5 +59,5 @@ and dependency-audit.json for native imports. These do not certify arbitrary
 machines or eliminate antivirus/enterprise policy compatibility limitations.
 
 Project code and original synthetic fixtures: MIT License, included at
-licenses/Monte-Carlo-Lab-LICENSE.txt. Third-party licenses remain separate;
-this license grants no rights to uploaded provider data.
+licenses/Monte-Carlo-Lab-LICENSE.txt. See THIRD_PARTY_NOTICES.txt and licenses/
+for third-party terms. The MIT license grants no rights to uploaded provider data.

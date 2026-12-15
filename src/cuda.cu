@@ -247,6 +247,29 @@ void hybrid_pipeline(const Request& r, const std::vector<double>* common, std::s
 std::string compiler_version() {
     return std::to_string(__CUDACC_VER_MAJOR__) + "." + std::to_string(__CUDACC_VER_MINOR__) + "." + std::to_string(__CUDACC_VER_BUILD__);
 }
+std::string device_id(const cudaDeviceProp& properties) {
+    std::string result;
+    const char* hex = "0123456789abcdef";
+    for (unsigned char byte : properties.uuid.bytes) {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+}
+std::vector<CudaDevice> cuda_devices() {
+    int count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == cudaErrorNoDevice) return {};
+    check(status, "CUDA device discovery");
+    std::vector<CudaDevice> devices;
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        cudaDeviceProp properties{};
+        check(cudaGetDeviceProperties(&properties, ordinal), "CUDA device properties");
+        devices.push_back({ordinal, properties.name, device_id(properties), properties.totalGlobalMem,
+                           properties.major, properties.minor});
+    }
+    return devices;
 }
 Result CudaEngine::run(const Request& r, const std::vector<double>* common) const {
     const auto portfolio = r.portfolio ? validate_portfolio_request(r, common) : PreparedPortfolio{};
@@ -272,9 +295,15 @@ Result CudaEngine::run(const Request& r, const std::vector<double>* common) cons
         int count = 0;
         check(cudaGetDeviceCount(&count), "CUDA device discovery");
         if (count == 0) throw std::runtime_error("No CUDA device available");
-        check(cudaSetDevice(0), "CUDA device selection");
+        if (device_ < 0 || device_ >= count) throw std::invalid_argument("CUDA device ordinal is unavailable");
         cudaDeviceProp properties{};
-        check(cudaGetDeviceProperties(&properties, 0), "CUDA device properties");
+        check(cudaGetDeviceProperties(&properties, device_), "CUDA device properties");
+        info.device_id = device_id(properties);
+        if (!expected_id_.empty() && info.device_id != expected_id_)
+            throw std::runtime_error("Selected CUDA device identity changed");
+        check(cudaSetDevice(device_), "CUDA device selection");
+        check(cudaGetDevice(&info.device_ordinal), "CUDA active device");
+        if (info.device_ordinal != device_) throw std::runtime_error("CUDA device selection mismatch");
         info.device_name = properties.name; info.compute_major = properties.major; info.compute_minor = properties.minor;
         info.compiler_version = compiler_version();
         info.curand_header_version = std::to_string(CURAND_VER_MAJOR) + "." + std::to_string(CURAND_VER_MINOR) + "." +

@@ -19,6 +19,8 @@ class ErrorPresentationTests(base.LocalAppContract):
     test_process_failure_timeout_and_cancellation = None
     test_quantity_cli_rejections = None
     test_real_single_and_portfolio_round_trip = None
+    test_simulated_devices_and_thread_limits = None
+    test_changed_device_keeps_cpu_result = None
 
     @unittest.skipUnless(os.name == 'nt', 'Real importer requires Windows PowerShell')
     def test_expected_errors_and_recovery(self):
@@ -49,7 +51,7 @@ class ErrorPresentationTests(base.LocalAppContract):
                     decoded = stderr[0].read_bytes().decode('utf-8',errors='strict')
                     self.assertIn('equity-data-common.ps1',decoded)
                     self.assertNotIn('\ufffd',decoded)
-                    self.assertEqual(self.request('/'+stderr[0].relative_to(module.ROOT).as_posix())[0],400)
+                    self.assertEqual(self.request('/'+stderr[0].name)[0],400)
                 valid = self.job('/api/data',example())
                 result = self.job('/api/run',self.settings(valid['id']) | {'scenarios':100})
                 self.assertEqual(result['state'],'completed')

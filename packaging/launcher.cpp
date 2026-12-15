@@ -63,7 +63,14 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     for(int i=1;i<argc;i++) if(std::wstring(argv[i])==L"--no-browser")quiet=true;
     SYSTEM_INFO systemInfo={};GetNativeSystemInfo(&systemInfo);
     if(systemInfo.wProcessorArchitecture!=PROCESSOR_ARCHITECTURE_AMD64){if(!quiet)MessageBoxW(nullptr,L"This package requires x64 Windows and an x64 CPU. ARM64 and 32-bit Windows are unsupported.",L"Monte Carlo Lab",MB_ICONERROR);LocalFree(argv);return 1;}
-    HANDLE mutex=CreateMutexW(nullptr,TRUE,L"Local\\MCLabPortableCPU-v1");
+#ifdef MC_LOCAL_CUDA
+    const wchar_t* mutexName = L"Local\\MCLabCudaLocal-v1";
+    const wchar_t* dataHome = L"MCLabCudaLocal";
+#else
+    const wchar_t* mutexName = L"Local\\MCLabPortableCPU-v1";
+    const wchar_t* dataHome = L"MCLabPortable";
+#endif
+    HANDLE mutex=CreateMutexW(nullptr,TRUE,mutexName);
     if(!mutex || GetLastError()==ERROR_ALREADY_EXISTS){if(!quiet)MessageBoxW(nullptr,L"Monte Carlo Lab portable is already running. Use its Stop application window before launching another copy.",L"Monte Carlo Lab",MB_ICONINFORMATION);return 2;}
     wchar_t exe[32768];GetModuleFileNameW(nullptr,exe,32768);fs::path root=fs::path(exe).parent_path();
     try {
@@ -77,7 +84,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         }
         if(count<10)throw std::runtime_error("Incomplete integrity list");
         wchar_t local[32768];if(!GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768))throw std::runtime_error("LOCALAPPDATA unavailable");
-        state=fs::path(local)/L"MCLabPortable"/L"sessions"/(std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
+        state=fs::path(local)/dataHome/L"sessions"/(std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
         for(int i=1;i+1<argc;i++) if(std::wstring(argv[i])==L"--state-dir")state=argv[++i];
         fs::create_directories(state);
         job=CreateJobObjectW(nullptr,nullptr);JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits={};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

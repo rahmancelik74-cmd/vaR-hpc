@@ -1,4 +1,5 @@
 #include "mc/output.hpp"
+#include "mc/cuda.hpp"
 #include "mc/portfolio.hpp"
 #include "mc/detail/cuda_plan.hpp"
 #include "mc/version.hpp"
@@ -48,6 +49,8 @@ void cuda_metadata(std::ostream& out, const CudaMetadata& c) {
     out << ",\"scenario_limit\":"
         << detail::cuda_scenario_limit << ",\"device\":";
     string_value(out, c.device_name);
+    out << ",\"device_ordinal\":" << c.device_ordinal << ",\"device_id\":";
+    string_value(out, c.device_id);
     out << ",\"compute_major\":" << c.compute_major << ",\"compute_minor\":" << c.compute_minor
         << ",\"nvcc_version\":"; string_value(out, c.compiler_version);
     out << ",\"driver_api_version\":" << c.driver_api_version << ",\"runtime_version\":" << c.runtime_version
@@ -91,6 +94,22 @@ void cuda_metadata(std::ostream& out, const CudaMetadata& c) {
     out << '}';
 }
 }
+void write_cuda_devices_json(std::ostream& out, const std::vector<CudaDevice>& devices) {
+    out << '[';
+    bool first = true;
+    for (const auto& device : devices) {
+        if (!first) out << ',';
+        first = false;
+        out << "{\"ordinal\":" << device.ordinal << ",\"name\":";
+        string_value(out, device.name);
+        out << ",\"id\":";
+        string_value(out, device.id);
+        out << ",\"memory_bytes\":" << device.memory_bytes
+            << ",\"compute_major\":" << device.compute_major
+            << ",\"compute_minor\":" << device.compute_minor << '}';
+    }
+    out << "]\n";
+}
 void write_run_json(std::ostream& output, const Request& r,
                     const Result& result, const CsvMetadata* csv) {
     if (!r.portfolio) validate_model(r.model);
@@ -104,6 +123,7 @@ void write_run_json(std::ostream& output, const Request& r,
     out << ",\"random_source\":";
     string_value(out, result.random_source);
     out << ",\"requested_threads\":" << result.requested_threads
+        << ",\"parallel_sort_threads\":" << r.parallel_sort_threads
         << ",\"threads_used\":" << result.threads_used
         << ",\"openmp_version\":" << result.openmp_version;
     out << ",\"cuda\":";

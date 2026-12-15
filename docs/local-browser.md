@@ -33,12 +33,19 @@ python -B scripts/start_local.py --cuda
 python -B scripts/start_local.py --serial-only --port 8766
 ```
 
-CUDA requires a compatible installed Toolkit/driver and NVIDIA GPU. The CUDA
-launcher compiles for the local native GPU architecture, avoiding reliance on
-newer PTX JIT support in an older driver. Moving that binary to a different GPU
-requires rebuilding. GPU availability is established by a real startup execution,
-not merely Toolkit presence; a failed probe disables that backend with its actual
-error. Every analysis failure remains a failure; modes never fall back.
+CUDA requires an installed compatible Toolkit, driver and NVIDIA GPU. The build
+targets native GPU architecture. Rebuild if the selected GPU architecture lacks
+a compatible image. The application lists devices visible to the CUDA runtime
+and requires a physical device choice. Native execution checks the chosen ordinal
+and device identity. Discovery and execution failures have separate statuses.
+The application exposes CUDA Full Device exclusively.
+
+For native troubleshooting, `mc_var --app-capabilities` reports build flags
+and `mc_var --list-cuda-devices` lists visible ordinals, models, memory and
+compute capability. A native CUDA run accepts `--cuda-device <ordinal>` and
+optionally `--cuda-device-id <id>` to verify the selected identity. Native runs
+that omit device selection retain ordinal 0. Treat inventory device IDs as
+local diagnostic identifiers.
 
 `--executable <path>` is an operator-only startup option, never a browser input.
 It requires the build's `local-app-build.json` Release/source/executable SHA-256
@@ -92,7 +99,10 @@ Every original row is validated, even outside the selected interval. The existin
 `scripts/import-equity-data.ps1` performs conversion and explicit inclusive
 filtering, recording excluded counts and transformations. Reordering is never
 enabled. Original CSV and metadata bytes are retained unchanged with SHA-256.
-The preview shows actual selected prices, a short table and import hash.
+The dataset panel lists declared names where provided, symbols, holdings,
+currency, source, adjustment, date coverage, observation and usable-return
+counts. The local Close preview marks the first and last rows and the number
+omitted. Editing or resetting the dataset invalidates the preview and results.
 
 Metadata follows `data/source-metadata.example.json`, with two additional required
 fields, `currency_basis_url` and `close_definition`. Replace every placeholder
@@ -123,7 +133,11 @@ is no currency conversion. Single-asset calibration invokes the existing C++
 `--csv` tool; its new optional `--quantity` scales only initial holding value
 before Engine::run (default 1, CSV only). Portfolio calibration calls the existing
 `calibrate_portfolio.calibrate` function and serializes unchanged portfolio-v1;
-asset order is ascending ASCII ticker. No calibration mathematics are duplicated.
+asset order is ascending ASCII ticker. The pre-run panel uses the same
+single-asset log-return and sample-variance formulas and the existing portfolio
+calibrator's statistics. It shows decimal per-day log-return moments, per-year
+price drift, volatility per square root of year, and aligned return correlations
+for portfolios. The final results retain the validated dataset snapshot.
 Portfolio correlation/Cholesky checks and unsupported near-singular cases remain
 unchanged. No general analytical portfolio VaR is manufactured.
 
@@ -131,34 +145,33 @@ unchanged. No general analytical portfolio VaR is manufactured.
 
 Select one or several available engines for sequential comparison. Scenarios:
 1..10,000,000; seed: uint64, kept as text to preserve every bit; horizon:
-1..2520 trading days, at 252 observations/year. OpenMP threads:
-1..min(32, logical CPU count). CUDA full-device rejects batch settings; explicit
-hybrid requires 1..10,000,000 batch scenarios. The service independently validates
-settings and incompatible backend options. There is one active operation,
-including import/validation, and at most four sequential engine configurations.
-A startup probe cannot guarantee future GPU memory availability.
+1..2520 trading days, at 252 observations/year. Select Serial CPU, OpenMP Classic,
+OpenMP Parallel Sort and CUDA Full Device independently. Each OpenMP variant
+accepts a generation thread request in 1..min(32, logical CPU count).
+Classic uses a serial full sort. Parallel Sort accepts a separate sort team
+bound of 1..10, including single-worker sorting at 1. Choose a visible CUDA
+ordinal even on a single-GPU machine. The application rejects unsupported GPU
+options before executing the comparison. One operation at a time is allowed.
 
-Results use the actual engine JSON: 95%/99% nearest-rank VaR, V0, unit, N, seed,
-model/horizon, backend/mode and engine wall time. Negative VaR is retained;
-general portfolio analytical fields remain null. The engine timing boundary is
-unchanged: allocation, RNG, simulation, quantile, necessary transfers,
-synchronization and cleanup, excluding shared calibration and output. Application
-elapsed time additionally includes settings validation, calibration, process
-startup, output handling and sequential runs. Each selected engine uses a fresh
-process; context/driver caches are not flushed. Timings are illustrative, not
-formal benchmarks or statistical acceptance. Equal seeds across engines, modes
-and batch partitions do not imply equal samples. No loss distribution is drawn.
+Results report the executed configuration, validated holdings, coverage, V0,
+95%/99% VaR, horizon, scenario count, seed, currency, hardware and runtime.
+Negative VaR is retained. General portfolio analytical VaR is unavailable.
+The GPU summary uses the engine-reported model and ordinal. Engine time covers
+allocation, RNG, simulation, quantile, required transfers, synchronization and
+cleanup, excluding shared calibration and output. Application elapsed also
+includes calibration, process startup and sequential execution. Each engine
+runs in a fresh process. Timings are illustrative. Equal seeds across engines
+do not imply equal samples. The zero-origin chart and accessible table show
+measured engine runtimes. Speedup divides the successful same-run baseline
+runtime by the row runtime, separately for Serial CPU and OpenMP Parallel Sort.
 
-Jobs expose running, completed, failed and cancelled states with elapsed time;
-there is no fabricated percentage. Cancellation is a request until worker cleanup
-finishes. Windows taskkill /T /F terminates the owned child tree; no arbitrary PID
-is accepted by HTTP. Process timeouts are 120 seconds per child with a 180-second
-job deadline checked during child execution. Small bounded Python validation/
-serialization steps finish cooperatively. Failed/cancelled comparisons do not
-produce downloadable completed results. Successful JSON/CSV downloads require
-an explicit button click and include settings, provenance (including selected
-input prices), hashes and build identity. Treat downloads as private when source
-rights require it; do not publish them automatically.
+Jobs expose running, completed, partial, failed and cancelled states. Cancel
+requests wait for owned child cleanup. Per-child timeout is 120 seconds, with
+a 180-second job deadline checked during child execution. A failed variant
+retains successful rows and labels the comparison partial. Cancelled jobs can
+show retained rows with downloads disabled. Explicit JSON/CSV exports include
+summary provenance, settings, hardware, status and build hashes. Close preview
+rows, private local paths, source URLs and hardware UUIDs stay out of exports.
 
 Network/request limits: bind IPv4 loopback only; explicit localhost/127.0.0.1
 Host allowlist, same-origin JSON POSTs, cross-site rejection, no CORS, no-store,
@@ -181,7 +194,7 @@ This is a local research tool, not a hardened public multiuser server.
 `ctest --test-dir build-local-app --output-on-failure` runs the registered current
 engine regressions and the browser-service adapter tests. The latter compare
 HTTP results against direct CLI JSON for identical artificial requests, exercise
-single/portfolio and available engines/modes, downloads, malformed input,
+single/portfolio and available engine configurations, downloads, malformed input,
 missing metadata/calendar/sessions, invalid parameters, unavailable backend,
 process failure/timeout, cancellation and request/file size guards. Tests use
 Windows PowerShell for imports; those integration cases skip explicitly on

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -102,7 +103,10 @@ def main():
         assert file_version(executable,'OriginalFilename')==executable.name
     env={k:v for k,v in os.environ.items() if not k.startswith(('PYTHON','CONDA','VIRTUAL_ENV'))}
     env['PATH']=str(Path(os.environ['SystemRoot'])/'System32')
-    env['LOCALAPPDATA']=str(work/('User data '+chr(0xFC)+chr(0x131)+' with spaces'))
+    # Keep the synthetic runtime workspace short even when the extracted ZIP
+    # is checked deep under a run directory. Windows PowerShell has a path limit.
+    user_data = tempfile.TemporaryDirectory(prefix='MC Lab '+chr(0xFC)+chr(0x131)+' ')
+    env['LOCALAPPDATA']=user_data.name
     state=work/'launcher-state'
     command=[str(app/'Start Monte Carlo Lab.exe'),'--no-browser','--state-dir',str(state)]
     launcher=subprocess.Popen(command,env=env,cwd=work)
@@ -132,7 +136,7 @@ def main():
         duplicate=subprocess.run(command,env=env,cwd=work,timeout=10)
         assert duplicate.returncode==2
         checks.append('Repeated launcher rejected without opening an unrelated service')
-        settings_engines=[{'backend':'serial'},{'backend':'openmp','threads':2}]
+        settings_engines=[{'backend':'serial'},{'backend':'openmp','threads':2},{'backend':'openmp','threads':2,'sort_threads':2}]
         workspace=Path(env['LOCALAPPDATA'])/'MCLabPortable/workspace'
         for kind in ('single','portfolio'):
             dataset=finish(api('/api/data',{'example':kind}));assert dataset['state']=='completed',dataset
@@ -145,14 +149,22 @@ def main():
                 prefix=['--portfolio',str(model),'10003','42']
             for actual,config in zip(result['results'],settings_engines):
                 options=['--backend',config['backend']]+(['--threads','2'] if config['backend']=='openmp' else [])
+                if 'sort_threads' in config:
+                    options += ['--sort-threads', str(config['sort_threads'])]
                 direct=json.loads(subprocess.check_output([str(app/'resources/bin/mc_var.exe')]+prefix+options+['--json'],env=env,cwd=work))
+                if direct.get('portfolio'):
+                    for asset in direct['portfolio']['assets']:
+                        del asset['initial_price']
                 for key in ('estimates','model','portfolio','calibration','seed','scenarios','backend'):assert direct.get(key)==actual.get(key),key
+            assert result['results'][1]['estimates'] == result['results'][2]['estimates']
+            assert result['provenance']['data_type'] == 'synthetic' and result['provenance']['origin'] == 'example'
+            assert 'price_preview' not in result['provenance']
             with urllib.request.urlopen(url+'/api/jobs/'+result['id']+'/json') as response:assert json.load(response)['results']==result['results']
             with urllib.request.urlopen(url+'/api/jobs/'+result['id']+'/csv') as response:rows=list(csv.DictReader(io.StringIO(response.read().decode('ascii'))))
-            assert len(rows)==4
+            assert len(rows)==6
             for row,(r,e) in zip(rows,[(r,e) for r in result['results'] for e in r['estimates']]):
                 assert float(row['mc_var'])==e['mc_var'] and float(row['engine_ms'])==r['end_to_end_ms']
-            checks.append(kind+': actual serial/OpenMP, direct CLI equality and precise JSON/CSV exports')
+            checks.append(kind+': actual serial and both OpenMP sorts, direct CLI equality and precise JSON/CSV exports')
         valid=finish(api('/api/data',upload()));assert valid['state']=='completed',valid
         assert finish(run(valid,n=100))['state']=='completed'
         raw=(app/'resources/local_app/examples/ALPHA.csv').read_bytes()
@@ -209,6 +221,7 @@ def main():
             (state/'stop.request').write_text('stop')
             try:launcher.wait(timeout=25)
             except subprocess.TimeoutExpired:launcher.kill();launcher.wait()
+        user_data.cleanup()
 
 
 if __name__=='__main__':main()

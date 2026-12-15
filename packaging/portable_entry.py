@@ -41,7 +41,8 @@ def main():
         if not ps.is_file():
             raise RuntimeError('Windows PowerShell 5.1 is required. Restore this built-in Windows component.')
         from local_app.server import Application, Server
-        workspace = Path(os.environ['LOCALAPPDATA'])/'MCLabPortable'/'workspace'
+        edition_home = 'MCLabCudaLocal' if manifest['edition'] == 'cuda-local' else 'MCLabPortable'
+        workspace = Path(os.environ['LOCALAPPDATA'])/edition_home/'workspace'
         workspace.mkdir(parents=True, exist_ok=True)
         app = Application(RESOURCES/'bin/mc_var.exe', workspace=workspace, package=manifest)
         if not app.capabilities['openmp']['available']:

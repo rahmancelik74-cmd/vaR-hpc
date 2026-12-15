@@ -1,4 +1,4 @@
-"""Build an allowlisted CPU portable ZIP. Standard library only; Windows build tools required."""
+"""Build an allowlisted CPU portable ZIP or a CUDA launcher for this Windows host."""
 import argparse
 import hashlib
 import json
@@ -14,6 +14,7 @@ import zipfile
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 from start_local import build, source_hash
+from portable_notices import write_notices
 PYTHON_URL='https://www.python.org/ftp/python/3.14.9/python-3.14.9-embed-amd64.zip'
 PYTHON_SHA='3c01d7cfc666f746a6f064f60fb2156ab0ec464d3d738ab796371a46a9bb24a2'
 RUNTIME=['python.exe','python314.dll','python3.dll','vcruntime140.dll','vcruntime140_1.dll',
@@ -24,6 +25,7 @@ ASSETS=['local_app/server.py','local_app/static/index.html','local_app/static/ap
 ASSETS += ['local_app/examples/'+x for x in ['ALPHA.csv','ALPHA.json','BETA.csv','BETA.json','request-single.json','request-portfolio.json']]
 CRT=['msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll',
      'vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll','concrt140.dll']
+CUDA_DLLS = {'cudart64_13.dll', 'curand64_10.dll'}
 
 
 def digest(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -50,7 +52,7 @@ def environment():
     return install,env
 
 
-def dependencies(stage,env):
+def dependencies(stage,env,cuda_external=()):
     report={}
     system=Path(os.environ['SystemRoot'])/'System32'
     for p in stage.rglob('*'):
@@ -61,6 +63,8 @@ def dependencies(stage,env):
             bundled=(p.parent/name).is_file()
             os_contract=name.lower().startswith(('api-ms-win-','ext-ms-win-'))
             sensitive=name.lower().startswith(('python','vcruntime','msvcp','vcomp','lib'))
+            if p.name == 'mc_var_cuda.exe' and name.lower() in cuda_external:
+                continue
             if not bundled and (sensitive or not (os_contract or (system/name).is_file())):
                 raise RuntimeError('Unresolved package dependency: '+p.name+' -> '+name)
         report[p.relative_to(stage).as_posix()]=names
@@ -68,7 +72,13 @@ def dependencies(stage,env):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True);args=parser.parse_args()
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--cuda-local', action='store_true')
+    parser.add_argument('--build-dir', type=Path, help='New native CPU build directory under results')
+    parser.add_argument('--cuda-build-dir', type=Path, help='New native CUDA build directory under results')
+    parser.add_argument('--license-file', type=Path, help='Previously obtained matching Visual Studio license document')
+    args=parser.parse_args()
     out=args.output.resolve()
     if not out.is_relative_to(ROOT/'results') or out.exists():raise ValueError('Output must be a new directory below ignored results')
     if os.name!='nt':raise RuntimeError('Windows x64 builder required')
@@ -76,9 +86,25 @@ def main():
     dirty=bool(subprocess.check_output(['git','diff','HEAD','--name-only'],cwd=ROOT))
     for variable in ('CL','_CL_','CFLAGS','CXXFLAGS'):
         os.environ.pop(variable,None)  # Build-process-only isolation, never global settings.
-    executable=build(False,True)
     install,env=environment()
-    stage=out/'Monte Carlo Lab CPU';stage.mkdir(parents=True)
+    edition = 'cuda-local' if args.cuda_local else 'cpu'
+    stage=out/('Monte Carlo Lab CUDA Local' if args.cuda_local else 'Monte Carlo Lab CPU')
+    stage.mkdir(parents=True)
+    def native_build(folder, cuda):
+        folder = folder.resolve()
+        if not folder.is_relative_to(ROOT/'results') or folder.exists():
+            raise ValueError('Native build output must be a new directory under results')
+        return build(cuda, True, folder)
+    executable = native_build(args.build_dir or out/'native-cpu', False)
+    cuda_external = set()
+    if args.cuda_local:
+        cuda_executable = native_build(args.cuda_build_dir or out/'native-cuda', True)
+        # The native build verified the exact DLL imports beside its test binaries.
+        # The local launcher uses those installed toolkit components at runtime.
+        cuda_external = {name for name in CUDA_DLLS if (cuda_executable.parent/name).is_file()}
+        if cuda_external != CUDA_DLLS:
+            raise RuntimeError('Local CUDA launcher requires the installed CUDA 13.x runtime and cuRAND')
+        copy(cuda_executable, stage/'resources/bin/mc_var_cuda.exe')
     for name in ASSETS:copy(ROOT/name,stage/'resources'/name)
     copy(ROOT/'packaging/portable_entry.py',stage/'resources/portable_entry.py')
     copy(executable,stage/'resources/bin/mc_var.exe')
@@ -107,9 +133,10 @@ catch { Write-EquityJson $request.ErrorReportFile @{schema_version=1;code=$_.Exc
     for name in CRT:
         if (redist/'Microsoft.VC143.CRT'/name).exists():copy(redist/'Microsoft.VC143.CRT'/name,stage/'resources/bin'/name)
     copy(redist/'Microsoft.VC143.OpenMP/vcomp140.dll',stage/'resources/bin/vcomp140.dll')
-    subprocess.run([build_tool('mt.exe',env),'-nologo','-manifest',str(ROOT/'packaging/windows-utf8.manifest'),
-                    '-outputresource:'+str(stage/'resources/bin/mc_var.exe')+';#1'],env=env,check=True)
-    launcher=stage/'Start Monte Carlo Lab.exe'
+    for engine in (stage/'resources/bin').glob('*.exe'):
+        subprocess.run([build_tool('mt.exe',env),'-nologo','-manifest',str(ROOT/'packaging/windows-utf8.manifest'),
+                        '-outputresource:'+str(engine)+';#1'],env=env,check=True)
+    launcher=stage/('Start Monte Carlo Lab CUDA.exe' if args.cuda_local else 'Start Monte Carlo Lab.exe')
     version_match=re.search(r'project\(gpu_montecarlo VERSION (\d+)\.(\d+)\.(\d+) LANGUAGES CXX\)',
                             (ROOT/'CMakeLists.txt').read_text(encoding='ascii'))
     if not version_match:raise ValueError('Expected numeric CMake project version')
@@ -126,10 +153,23 @@ catch { Write-EquityJson $request.ErrorReportFile @{schema_version=1;code=$_.Exc
                    cwd=out,env=env,check=True)
     compiler=install/'VC/Tools/MSVC'/env['VCTOOLSVERSION'].strip('/\\')/'bin/Hostx64/x64/cl.exe'
     env['PATH']=str(compiler.parent)+';'+env['PATH']
-    subprocess.run([str(compiler),'/nologo','/std:c++17','/EHsc','/O2','/MT',str(ROOT/'packaging/launcher.cpp'),str(out/'launcher-version.res'),
+    launcher_flags = ['/DMC_LOCAL_CUDA'] if args.cuda_local else []
+    subprocess.run([str(compiler),'/nologo','/std:c++17','/EHsc','/O2','/MT',*launcher_flags,str(ROOT/'packaging/launcher.cpp'),str(out/'launcher-version.res'),
                     '/Fo'+str(out/'launcher.obj'),'/Fe'+str(launcher),'/link','/SUBSYSTEM:WINDOWS'],cwd=out,env=env,check=True)
     copy(ROOT/'packaging/START_HERE.txt',stage/'START_HERE.txt')
-    copy(ROOT/'packaging/THIRD_PARTY_NOTICES.txt',stage/'THIRD_PARTY_NOTICES.txt')
+    if args.cuda_local:
+        start = stage/'START_HERE.txt'
+        content = start.read_text(encoding='ascii').replace('CPU PORTABLE EDITION v1', 'CUDA LOCAL EDITION')
+        content = content.replace('Extract the ENTIRE ZIP into a normal local folder. Do not run inside the ZIP.',
+                                  'Keep the complete local CUDA folder together on this computer.')
+        content = content.replace('extract the original ZIP again', 'rebuild the local folder')
+        content = content.replace('Start Monte Carlo Lab.exe', launcher.name).replace('MCLabPortable', 'MCLabCudaLocal')
+        content = content.replace('CUDA is unavailable in this CPU edition; it is never substituted silently.',
+                                  'CUDA Full Device requires the installed NVIDIA driver and CUDA 13.x x64 toolkit.\n'
+                                  '   Set CUDA_PATH to the installed toolkit if needed. CPU remains available independently.')
+        content = content.replace('installed Python/Git/build/CUDA tools are required.', 'installed Python/Git/build tools are required.')
+        start.write_text(content, encoding='ascii')
+    notices = write_notices(ROOT/'packaging', stage, cuda_executable.parent if args.cuda_local else None)
     copy(ROOT/'LICENSE',stage/'licenses/Monte-Carlo-Lab-LICENSE.txt')
     # Include upstream license text unmodified, in addition to its runtime copy.
     copy(stage/'runtime/LICENSE.txt',stage/'licenses/Python-LICENSE.txt')
@@ -138,18 +178,30 @@ catch { Write-EquityJson $request.ErrorReportFile @{schema_version=1;code=$_.Exc
         raise RuntimeError('Use a licensed Visual Studio Community, Professional or Enterprise builder')
     license_document='Community' if license_edition=='Community' else 'Enterprise-Professional'
     license_url=f'https://visualstudio.microsoft.com/wp-content/uploads/2021/11/Visual-Studio-2022-{license_document}-License-EN.docx'
-    (stage/'licenses/Visual-Studio-2022-License.docx').write_bytes(urllib.request.urlopen(license_url,timeout=60).read())
-    audit=dependencies(stage,env)
+    license_path = stage/'licenses/Visual-Studio-2022-License.docx'
+    if args.license_file:
+        if not zipfile.is_zipfile(args.license_file):
+            raise ValueError('Expected a Visual Studio license DOCX')
+        copy(args.license_file, license_path)
+    else:
+        license_path.write_bytes(urllib.request.urlopen(license_url,timeout=60).read())
+    audit=dependencies(stage,env,cuda_external)
     save(stage/'dependency-audit.json',audit)
     files={p.relative_to(stage).as_posix():digest(p) for p in sorted(stage.rglob('*')) if p.is_file()}
-    manifest=dict(schema_version=1,package_version='1',application_version=version,edition='cpu',configuration='Release',source_revision=revision,
+    manifest=dict(schema_version=1,package_version='1',application_version=version,edition=edition,configuration='Release',source_revision=revision,
                   source_tracked_worktree_dirty_at_build=dirty,source_sha256=source_hash(),runtime='CPython 3.14.9 embedded x64 (trimmed optional extensions)',
                   runtime_upstream_url=PYTHON_URL,runtime_upstream_sha256=PYTHON_SHA,
                   compiler_toolset=env['VCTOOLSVERSION'].strip('/\\'),vs_builder_edition=license_edition,
                   engine_windows_codepage='UTF-8 application manifest',cpu_target='baseline MSVC x64; no /arch override',files=files)
+    if args.cuda_local:
+        manifest['cuda_external_dlls'] = sorted(cuda_external)
+        manifest['cccl'] = notices
     save(stage/'package-manifest.json',manifest)
     hashes={**files,'package-manifest.json':digest(stage/'package-manifest.json')}
     (stage/'integrity.sha256').write_text(''.join(f'{value}  {name}\n' for name,value in sorted(hashes.items())),encoding='ascii')
+    if args.cuda_local:
+        print(json.dumps({'launcher':str(launcher),'sha256':digest(launcher),'edition':edition}))
+        return
     target=out/f'mc-lab-portable-cpu-v1-{revision[:12]}.zip'
     with zipfile.ZipFile(target,'x',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
         for p in sorted(stage.rglob('*')):
