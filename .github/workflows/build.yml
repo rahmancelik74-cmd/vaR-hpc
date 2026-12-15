@@ -52,8 +52,30 @@ jobs:
         with:
           python-version: '3.11'
           architecture: x64
+      - name: Verify the archived Visual Studio 2022 Enterprise license
+        shell: python
+        run: |
+          # The upstream DOCX endpoint can reject hosted runners. Read only the
+          # matching original document from the pinned, previously shipped ZIP.
+          import hashlib, io, os, pathlib, urllib.request, zipfile
+          url = ("https://github.com/rahmancelik74-cmd/vaR-hpc/releases/download/"
+                 "portable-cpu-v1-preview/mc-lab-portable-cpu-ab184ae913e52d9b41deadc9b0df316a4b189b55.zip")
+          with urllib.request.urlopen(url, timeout=60) as response:
+              archive = response.read()
+          if hashlib.sha256(archive).hexdigest() != "3e6836f8c50936b87480b9488559d5326bfc5872d49fc8d06a9248c4c40b3b77":
+              raise SystemExit("Unexpected reference archive")
+          with zipfile.ZipFile(io.BytesIO(archive)) as package:
+              document = package.read("licenses/Visual-Studio-2022-License.docx")
+          if hashlib.sha256(document).hexdigest() != "9c0cd52b20db9d081854c75bd1b50c75514b8f8cb09c8cad15e89d90b97b5bf3":
+              raise SystemExit("Unexpected Visual Studio license")
+          (pathlib.Path(os.environ["RUNNER_TEMP"]) / "vs2022.docx").write_bytes(document)
       - name: Build CPU portable ZIP and audit native dependencies
-        run: python -B scripts/build_portable.py --output results/portable-ci
+        shell: pwsh
+        run: |
+          python -B scripts/build_portable.py --output results/portable-ci --license-file "$env:RUNNER_TEMP/vs2022.docx"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = Get-Content -Raw -LiteralPath 'results/portable-ci/Monte Carlo Lab CPU/package-manifest.json' | ConvertFrom-Json
+          if ($manifest.vs_builder_edition -notin 'Enterprise','Professional') { throw 'Unexpected builder edition' }
       - name: Test extracted package in paths with spaces and non-ASCII characters
         shell: powershell
         run: |
@@ -62,7 +84,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retained CPU application and engine regressions
         shell: powershell
-        run: ctest --test-dir build-local-app --output-on-failure
+        run: ctest --test-dir results/portable-ci/native-cpu --no-tests=error --output-on-failure
       - name: Publish portable CPU artifact (no Release or tag)
         uses: actions/upload-artifact@v4
         with:
