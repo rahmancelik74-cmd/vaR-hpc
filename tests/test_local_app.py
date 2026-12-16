@@ -80,8 +80,22 @@ class LocalAppContract(unittest.TestCase):
 
     def test_host_origin_and_upload_limits(self):
         self.assertEqual(self.request('/api/info', host='attacker.invalid')[0], 400)
-        self.assertEqual(self.request('/api/run', {}, origin='http://attacker.invalid')[0], 400)
-        self.assertEqual(self.request('/api/run', {}, headers={'Content-Length': str(MAX_BODY+1)})[0], 413)
+        # These rejections must happen before reading a body. Sending JSON after
+        # the headers can race the server closing the socket on Windows.
+        for origin, size, expected in (('http://attacker.invalid', 2, 400),
+                                       (f'http://127.0.0.1:{self.port}', MAX_BODY + 1, 413)):
+            with self.subTest(origin=origin, size=size):
+                connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+                try:
+                    connection.request('POST', '/api/run', headers={
+                        'Origin': origin, 'Content-Type': 'application/json',
+                        'Content-Length': str(size),
+                    })
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, expected)
+                    self.assertIn('error', json.loads(response.read()))
+                finally:
+                    connection.close()
         self.assertEqual(self.request('/../../AGENTS.md')[0], 400)
         payload = example()
         payload['assets'][0]['csv'] = base64.b64encode(b'x'*(1024*1024+1)).decode()
