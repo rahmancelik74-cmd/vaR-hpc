@@ -1,0 +1,3 @@
+# Tooling stays in the repo but does not decide the repo language on GitHub.
+*.py -linguist-detectable
+*.ps1 -linguist-detectable

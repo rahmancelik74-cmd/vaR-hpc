@@ -1,71 +1,103 @@
-# GPU Accelerated Monte Carlo Simulation for Financial Risk Analysis
+# Monte Carlo Lab
 
-Abdurrahman Celik - application v0.3.0, 16 October 2026.
+[![CPU build and tests](https://github.com/rahmancelik74-cmd/vaR-hpc/actions/workflows/build.yml/badge.svg)](https://github.com/rahmancelik74-cmd/vaR-hpc/actions/workflows/build.yml)
 
+GPU Accelerated Monte Carlo Simulation for Financial Risk Analysis. Individual
+capstone project by Abdurrahman Celik, Uskudar University. Version 0.3.0.
 
-I developed this project to evaluate the numerical correctness, reproducibility
-and performance of serial C++, OpenMP and CUDA Monte Carlo implementations.
+This C++17 program estimates Value-at-Risk: the loss a position should stay
+under with 95% or 99% probability. It simulates up to 10 million price scenarios
+on one of three engines: serial C++, OpenMP or CUDA. The project asks when a GPU
+saves time over a parallel CPU version of the same calculation.
 
-Project code and original synthetic fixtures: [MIT License](LICENSE).
-Third-party components retain their own licenses; provider data is not licensed here.
-[Code signing policy](docs/code-signing.md): the application has been submitted;
-provider acceptance and certificate access are unconfirmed. Portable downloads
-remain unsigned.
+## Results
 
-Local browser application: run `python -B scripts/start_local.py`, then open
-`http://127.0.0.1:8765`. See [prerequisites, supported data and limits](docs/local-browser.md)
-for synthetic examples, strict local uploads, engine comparisons and downloads.
+| Scenarios | Serial | OpenMP, fastest setting | CUDA | Fastest engine |
+| ---: | ---: | ---: | ---: | :--- |
+| 100,000 | 9.7 ms | 3.9 ms | 95.2 ms | CPU, by 24.5x |
+| 1,000,000 | 106.2 ms | 32.9 ms | 98.3 ms | CPU, by 3.0x |
+| 10,000,000 | 1,173.2 ms | 411.7 ms | 116.6 ms | GPU, by 3.5x |
 
-Optional [synthetic portfolio mode](docs/portfolio.md) supports 1..5 assets on
-serial, OpenMP and full-device or explicit hybrid CUDA, with independent structural/moment checks.
-The [portfolio hybrid contract and local evidence](docs/portfolio-hybrid.md)
-cover global host quantiles and bounded GPU batches.
-It is a separate extension; existing single-asset acceptance and campaigns remain unchanged.
-The [published portfolio implementation](https://github.com/rahmancelik74-cmd/vaR-hpc/commit/f0b887819976ff0b579acc1a308991177f05aeda)
-has [successful exact-SHA CPU CI](https://github.com/rahmancelik74-cmd/vaR-hpc/actions/runs/40136758943).
-Local Windows/OpenMP/RTX validation is separate; hosted CI did not execute CUDA.
-See [current delivery status and the historical evidence clarification](docs/portfolio.md#published-implementation-and-hosted-ci).
-Separate [portfolio statistical validation and formal timing](docs/portfolio-campaign.md)
-retain a frozen independent-reference protocol, all native seeds, all benchmark
-samples and uncertainty-limited outcomes; historical single-asset ratios are unchanged.
+This is a summary: it shows only the fastest OpenMP setting for each size. Each
+time is the mean of 10 runs after 3 warm-ups. Every run is a new process, so the
+CUDA times include GPU start-up. Measured on 3 November 2026 on an Intel Core
+i7-12650H with an NVIDIA RTX 4060 Laptop GPU under Windows.
+[Method and limits](evidence/parallel-full-sort-20261103/README.md),
+[all rows](evidence/parallel-full-sort-20261103/aggregate.csv).
 
-Technical [reproducibility entry point](docs/reproducibility.md) and
-[FR/NFR evidence audit](docs/requirements-audit.md): distinguish clean software
-builds, selected public integrity checks, local raw archives and offline figures.
-Kernel-scope [DRAM baseline](evidence/v030-dram-baseline-20261020/README.md)
-reporting is complete within its recorded scope, using the documented NVIDIA
-App configuration-bandwidth reference. See the
-[reference interpretation and limits](docs/acceptance-source.md#documented-peak-interpretation-audit-2026-10-21).
-The [evidence guide](docs/evidence-guide.md) distinguishes current summaries,
-original experiment records and historical document snapshots.
+### What the measurements show
 
-Current OpenMP implementation and verification procedure:
-[docs/openmp.md](docs/openmp.md). Serial remains the default backend.
-Fresh CPU scaling procedure and recorded limits:
-[docs/cpu-benchmark.md](docs/cpu-benchmark.md).
-Completed formal primary CPU/GPU comparison, all 24 rows and limitations:
-[docs/cpu-gpu-benchmark.md](docs/cpu-gpu-benchmark.md#formal-primary-result-2026-10-19).
-At 10 million scenarios, full-device reached 9.739930524x serial and 8.307208722x
-best measured OpenMP; the 10x serial target was not met.
-Separate instrumented CUDA stage timings and limits:
-[docs/cuda-stage-diagnostics.md](docs/cuda-stage-diagnostics.md).
-Optional full-device CUDA backend (N <= 10000000, memory preflight, disabled by default):
-[docs/cuda-skeleton.md](docs/cuda-skeleton.md).
-Explicit bounded-memory CUDA batching with a global host quantile:
-[docs/cuda-hybrid.md](docs/cuda-hybrid.md).
-Historical equity import and provenance requirements:
-[docs/historical-data.md](docs/historical-data.md).
-Current data rights and local session-date audit:
-[docs/data-rights-and-calendar.md](docs/data-rights-and-calendar.md).
-Small offline serial/OpenMP demonstration:
-[docs/synthetic-demo.md](docs/synthetic-demo.md).
-CPU and GPU demonstration launchers, technical explanations and recovery:
-[docs/live-demos.md](docs/live-demos.md).
+- **Sorting was the bottleneck.** With single-threaded `std::sort`, sorting took
+  more than 90% of the 10-million-scenario OpenMP run on 4, 8 and 10 threads
+  ([stage timings](docs/cpu-stage-diagnostics.md)). A
+  [parallel merge sort](docs/parallel-full-sort.md) cut that run from 1,088.9 ms
+  to 411.7 ms on 8 threads.
+- **The GPU has a fixed cost.** A CUDA run takes about 95 ms even for 100,000
+  scenarios, so the CPU wins on small inputs. In a separate
+  [stage measurement](evidence/parallel-full-sort-20261103/gpu-stages.csv) at
+  10 million scenarios, the GPU pipeline itself took 23 ms of a 105 ms run.
+- **Two quantiles do not need a full sort.** Picking them with `std::nth_element`
+  was 11 times faster than sorting: 76 ms against 839 ms at 10 million scenarios.
+  This is a [stand-alone experiment](docs/quantile-selection-experiment.md);
+  the engines still sort.
 
-The contribution of this project is computational. GBM and VaR provide a
-well-defined, independently verifiable workload for comparing the correctness
-and performance of CPU and GPU implementations. No claim is made about
-predictive validity in real markets.
+An [earlier campaign](docs/cpu-gpu-benchmark.md#formal-primary-result-2026-10-19)
+on 19 October reported CUDA at 8.3x the best OpenMP run and 9.7x serial, short of
+the project's 10x serial target. That OpenMP version still sorted on one thread,
+which favored the GPU. In the 3 November campaign above, the GPU leads the parallel
+sort by 3.5x and serial by 10.06x, which meets the target.
+
+## How the results are checked
+
+The single-asset model has a closed-form answer. At 10 million scenarios and
+averaged over five random seeds, every engine landed within 0.03% of it, at both
+95% and 99%; the project accepts up to 1%
+([all eight checks](evidence/v030-convergence-windows-20261020/acceptance-10m.csv)).
+Separate tests feed identical random inputs to the CPU and GPU engines and compare
+the results.
+
+GitHub Actions builds and tests the CPU version on Linux and Windows. The hosted
+runners do not execute CUDA, so those tests run on the development laptop.
+
+The contribution is computational. Nothing here claims to predict real markets.
+
+## Try it
+
+- **Windows, no build tools:** download the
+  [portable CPU preview](https://github.com/rahmancelik74-cmd/vaR-hpc/releases/tag/portable-cpu-v1-preview).
+  It is unsigned.
+- **Local browser app from source:** run `python -B scripts/start_local.py`, then
+  open `http://127.0.0.1:8765`. See [prerequisites and limits](docs/local-browser.md).
+- **Command line:** see [Build](#build).
+
+## Documentation
+
+- **Use:** [local browser app](docs/local-browser.md),
+  [Windows portable package](docs/windows-portable.md),
+  [demo launchers](docs/live-demos.md), [synthetic demo](docs/synthetic-demo.md),
+  [experiment runner](docs/experiments.md)
+- **Engines:** [OpenMP](docs/openmp.md), [parallel sort](docs/parallel-full-sort.md),
+  [CUDA](docs/cuda-skeleton.md), [CUDA in bounded batches](docs/cuda-hybrid.md),
+  [portfolios of 1 to 5 assets](docs/portfolio.md),
+  [portfolio batches](docs/portfolio-hybrid.md)
+- **Measurements:** [CPU scaling](docs/cpu-benchmark.md),
+  [CPU and GPU campaigns](docs/cpu-gpu-benchmark.md),
+  [CPU stages](docs/cpu-stage-diagnostics.md),
+  [GPU stages](docs/cuda-stage-diagnostics.md),
+  [quantile selection](docs/quantile-selection-experiment.md),
+  [portfolio campaign](docs/portfolio-campaign.md),
+  [memory bandwidth baseline](evidence/v030-dram-baseline-20261020/README.md) and
+  [its reference limits](docs/acceptance-source.md#documented-peak-interpretation-audit-2026-10-21)
+- **Evidence:** [evidence guide](docs/evidence-guide.md),
+  [reproducibility](docs/reproducibility.md),
+  [requirements audit](docs/requirements-audit.md),
+  [portfolio delivery status](docs/portfolio.md#published-implementation-and-hosted-ci)
+- **Data:** [historical import](docs/historical-data.md),
+  [data rights and calendar](docs/data-rights-and-calendar.md)
+- **License and signing:** project code and synthetic fixtures use the
+  [MIT License](LICENSE). Third-party components keep their own licenses, and
+  provider data is not licensed here. Portable downloads are unsigned; see the
+  [code signing policy](docs/code-signing.md).
 
 ## Implementation
 
